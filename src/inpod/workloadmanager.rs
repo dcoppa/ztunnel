@@ -301,7 +301,7 @@ impl<'a> WorkloadProxyManagerProcessor<'a> {
 
     pub async fn process(&mut self, mut processor: WorkloadStreamProcessor) -> Result<(), Error> {
         processor
-            .send_hello()
+            .send_hello(self.state.serves_dns_capture_addresses())
             .await
             .map_err(|_| Error::AnnounceError("could not announce to node agent".into()))?;
 
@@ -445,6 +445,37 @@ pub(crate) mod tests {
                 _drain_tx: f.drain_tx,
             }
         }};
+    }
+
+    #[tokio::test]
+    async fn hello_announces_dns_capture_addresses_only_with_the_dns_proxy() {
+        if !crate::test_helpers::can_run_privilged_test() {
+            eprintln!("This test requires root; skipping");
+            return;
+        }
+        for dns_proxy in [true, false] {
+            let f = test_helpers::Fixture::new(crate::config::Config {
+                dns_proxy,
+                ..test_helpers::fixture_config()
+            });
+            let mut state = WorkloadProxyManagerState::new(
+                f.proxy_factory,
+                f.ipc,
+                f.inpod_metrics,
+                Default::default(),
+            );
+            let (s1, mut s2) = UnixStream::pair().unwrap();
+            let processor = WorkloadStreamProcessor::new(s1, f.drain_rx.clone());
+            let server = tokio::spawn(async move { read_hello(&mut s2).await });
+
+            let mut readiness = WorkloadProxyReadinessHandler::new(readiness::Ready::new(), None);
+            let mut processor_helper =
+                WorkloadProxyManagerProcessor::new(&mut state, &mut readiness);
+            assert_end_stream(processor_helper.process(processor).await);
+
+            let hello = server.await.unwrap();
+            assert_eq!(hello.dns_capture_addresses, Some(dns_proxy));
+        }
     }
 
     #[tokio::test]

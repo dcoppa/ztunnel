@@ -450,6 +450,10 @@ impl WorkloadProxyManagerState {
         Ok(())
     }
 
+    pub fn serves_dns_capture_addresses(&self) -> bool {
+        self.proxy_gen.serves_dns_capture_addresses()
+    }
+
     pub fn have_pending(&self) -> bool {
         !self.pending_workloads.is_empty()
     }

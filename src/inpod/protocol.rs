@@ -37,9 +37,10 @@ impl WorkloadStreamProcessor {
         WorkloadStreamProcessor { stream, drain }
     }
 
-    pub async fn send_hello(&mut self) -> std::io::Result<()> {
+    pub async fn send_hello(&mut self, dns_capture_addresses: bool) -> std::io::Result<()> {
         let r = ZdsHello {
             version: Version::V1 as i32,
+            dns_capture_addresses: Some(dns_capture_addresses),
         };
         self.send_msg(r).await
     }
@@ -264,6 +265,22 @@ mod tests {
     fn prep_request(p: zds::workload_request::Payload) -> Vec<u8> {
         let r = WorkloadRequest { payload: Some(p) };
         r.encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn hello_announces_the_dns_capture_addresses_it_is_given() {
+        for dns_capture_addresses in [true, false] {
+            let (s1, mut s2) = UnixStream::pair().unwrap();
+            let (_drain_tx, drain_rx) = crate::drain::new();
+            let mut processor = WorkloadStreamProcessor::new(s1, drain_rx);
+
+            processor.send_hello(dns_capture_addresses).await.unwrap();
+
+            let hello = crate::inpod::test_helpers::read_hello(&mut s2).await;
+            assert_eq!(hello.version(), Version::V1);
+            // Set explicitly, false included.
+            assert_eq!(hello.dns_capture_addresses, Some(dns_capture_addresses));
+        }
     }
 
     #[test]

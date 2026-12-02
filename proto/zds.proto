@@ -13,6 +13,11 @@ enum Version {
 
 message ZdsHello {
   Version version = 1;
+  // Whether ztunnel's DNS proxy is enabled and binds the DNS capture addresses given in
+  // AddWorkload. Without it, nothing answers on them, and the node agent must not redirect DNS
+  // queries there. ztunnel always sets it: false means its DNS proxy is disabled, and unset
+  // means a ztunnel that predates the DNS capture addresses.
+  optional bool dns_capture_addresses = 2;
 }
 
 message WorkloadInfo {

@@ -59,14 +59,23 @@ static UNSHARE: LazyLock<()> = LazyLock::new(|| {
 
 impl Default for Fixture {
     fn default() -> Fixture {
+        Fixture::new(fixture_config())
+    }
+}
+
+pub fn fixture_config() -> crate::config::Config {
+    crate::config::Config {
+        packet_mark: Some(1),
+        ..crate::config::construct_config(Default::default()).unwrap()
+    }
+}
+
+impl Fixture {
+    pub fn new(cfg: crate::config::Config) -> Fixture {
         crate::test_helpers::helpers::initialize_telemetry();
         LazyLock::force(&UNSHARE);
         let mut registry = Registry::default();
 
-        let cfg = crate::config::Config {
-            packet_mark: Some(1),
-            ..crate::config::construct_config(Default::default()).unwrap()
-        };
         let state = Arc::new(RwLock::new(ProxyState::new(None)));
         let cert_manager: Arc<crate::identity::SecretManager> =
             crate::identity::mock::new_secret_manager(std::time::Duration::from_secs(10));

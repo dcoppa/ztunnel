@@ -114,6 +114,11 @@ impl ProxyFactory {
             .await
     }
 
+    /// Whether new_dns_capture_proxy serves the DNS capture addresses.
+    pub fn serves_dns_capture_addresses(&self) -> bool {
+        self.config.dns_proxy
+    }
+
     /// Creates a DNS proxy for an in-pod workload on the DNS capture address `ip`, on the
     /// configured DNS proxy port. Returns None if the DNS proxy is disabled, or if, without
     /// port reuse, the configured DNS proxy listener already has this exact address.
@@ -124,7 +129,7 @@ impl ProxyFactory {
         socket_factory: Arc<dyn crate::proxy::SocketFactory + Send + Sync>,
         ip: IpAddr,
     ) -> Result<Option<dns::Server>, Error> {
-        if !self.config.dns_proxy {
+        if !self.serves_dns_capture_addresses() {
             return Ok(None);
         }
         let address = SocketAddr::new(ip, self.config.dns_proxy_addr.port());
@@ -292,11 +297,7 @@ mod tests {
     use crate::dns::{DNS_CAPTURE_IPV4, DNS_CAPTURE_IPV6};
     use crate::state::ProxyState;
 
-    // Creates the DNS capture proxy of a workload with the given configuration.
-    async fn dns_capture_proxy(
-        config: config::Config,
-        ip: IpAddr,
-    ) -> Result<Option<dns::Server>, Error> {
+    fn factory(config: config::Config, drain: DrainWatcher) -> ProxyFactory {
         let mut registry = Registry::default();
         let metrics = Arc::new(Metrics::new(&mut registry));
         let state = DemandProxyState::new(
@@ -306,17 +307,24 @@ mod tests {
             ResolverOpts::default(),
             metrics.clone(),
         );
-        let (_drain_tx, drain_rx) = crate::drain::new();
-        let factory = ProxyFactory::new(
+        ProxyFactory::new(
             Arc::new(config),
             state,
             crate::identity::mock::new_secret_manager(std::time::Duration::from_secs(10)),
             metrics,
             Some(dns::Metrics::new(&mut registry)),
-            drain_rx.clone(),
+            drain,
         )
-        .unwrap();
-        factory
+        .unwrap()
+    }
+
+    // Creates the DNS capture proxy of a workload with the given configuration.
+    async fn dns_capture_proxy(
+        config: config::Config,
+        ip: IpAddr,
+    ) -> Result<Option<dns::Server>, Error> {
+        let (_drain_tx, drain_rx) = crate::drain::new();
+        factory(config, drain_rx.clone())
             .new_dns_capture_proxy(
                 drain_rx,
                 WorkloadInfo {
@@ -382,5 +390,20 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn dns_capture_addresses_are_served_with_the_dns_proxy() {
+        for dns_proxy in [true, false] {
+            let config = config::Config {
+                dns_proxy,
+                ..config("127.0.0.1:15053", true)
+            };
+            let (_drain_tx, drain_rx) = crate::drain::new();
+            assert_eq!(
+                factory(config, drain_rx).serves_dns_capture_addresses(),
+                dns_proxy
+            );
+        }
     }
 }
