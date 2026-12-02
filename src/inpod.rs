@@ -73,6 +73,7 @@ pub struct WorkloadData {
     netns: std::os::fd::OwnedFd,
     workload_uid: WorkloadUid,
     workload_info: Option<istio::zds::WorkloadInfo>,
+    dns_capture_addresses: istio::zds::DnsCaptureAddresses,
 }
 
 #[derive(Debug)]

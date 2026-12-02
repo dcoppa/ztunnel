@@ -23,11 +23,26 @@ message WorkloadInfo {
   string service_account = 3;
 }
 
+// The node agent assigns DNS capture addresses when the workload's DNS queries reach the pod
+// network namespace on a network interface rather than from local sockets, as when the workload
+// runs in a virtual machine with Kata Containers, and DNATs the queries to them. ztunnel then also
+// binds the workload's DNS proxy on them, on the DNS proxy port. The addresses are fixed:
+// 169.254.7.53 and fd16:9254:7127:1337:ffff:ffff:ffff:53.
+enum DnsCaptureAddresses {
+  DNS_CAPTURE_ADDRESSES_NONE = 0;
+  DNS_CAPTURE_ADDRESSES_IPV4 = 1;
+  DNS_CAPTURE_ADDRESSES_IPV4_AND_IPV6 = 2;
+  DNS_CAPTURE_ADDRESSES_IPV6 = 3;
+}
+
 // Add a workload to the ztunnel. this will be accompanied by ancillary data contianing
 // the workload's netns file descriptor.
 message AddWorkload {
   string uid = 1;
   WorkloadInfo workload_info = 2;
+  // The DNS capture addresses the node agent assigned in the pod network namespace, for the
+  // workload's DNS proxy to also listen on.
+  DnsCaptureAddresses dns_capture_addresses = 3;
 }
 
 // Keep workload that we can't find in the fd cache. This can only be sent before SnapshotSent is sent

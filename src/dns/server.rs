@@ -25,7 +25,7 @@ use rand::rng;
 use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::fmt::{Display, Formatter};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
 use std::str::FromStr;
 use std::sync::{Arc, LazyLock};
@@ -50,6 +50,14 @@ use crate::state::workload::address::Address;
 use crate::state::workload::{HeadlessServiceMatch, Workload};
 use crate::strng::Strng;
 use crate::{config, dns};
+
+/// The IPv4 DNS capture address. See `DnsCaptureAddresses` in zds.proto: the node agent assigns
+/// the same address in the pod network namespace.
+pub const DNS_CAPTURE_IPV4: Ipv4Addr = Ipv4Addr::new(169, 254, 7, 53);
+/// The IPv6 DNS capture address. See `DnsCaptureAddresses` in zds.proto: the node agent assigns
+/// the same address in the pod network namespace.
+pub const DNS_CAPTURE_IPV6: Ipv6Addr =
+    Ipv6Addr::new(0xfd16, 0x9254, 0x7127, 0x1337, 0xffff, 0xffff, 0xffff, 0x53);
 
 const DEFAULT_TCP_REQUEST_TIMEOUT: u64 = 5;
 const DEFAULT_TCP_RESPONSE_BUFFER_SIZE: usize = 32;
@@ -97,6 +105,35 @@ impl Server {
             warn!(err=?e, "failed to determine if IPv6 was disabled; continuing anyways, but this may fail");
             true
         }));
+        Self::bind(
+            domain,
+            local_address.into_iter().collect(),
+            state,
+            forwarder,
+            metrics,
+            drain,
+            socket_factory,
+            local_workload_information,
+            prefered_service_namespace,
+            ipv6_enabled,
+        )
+        .await
+    }
+
+    /// Creates a new handler listening on exactly `addresses`, which must not be empty.
+    #[allow(clippy::too_many_arguments)] // no good way of grouping arguments here..
+    pub async fn bind(
+        domain: String,
+        addresses: Vec<SocketAddr>,
+        state: DemandProxyState,
+        forwarder: Arc<dyn Forwarder>,
+        metrics: Arc<Metrics>,
+        drain: DrainWatcher,
+        socket_factory: &(dyn SocketFactory + Send + Sync),
+        local_workload_information: Arc<LocalWorkloadFetcher>,
+        prefered_service_namespace: Option<String>,
+        ipv6_enabled: bool,
+    ) -> Result<Self, Error> {
         // Create the DNS server, backed by ztunnel data structures.
         let store = Store::new(
             domain,
@@ -111,14 +148,14 @@ impl Server {
         let handler = dns::handler::Handler::new(store.clone());
         let mut server = HickoryServer::new(handler);
         info!(
-            address=%local_address,
+            addresses=?addresses,
             component="dns",
             "starting local DNS server",
         );
         // We may have multiple TCP/UDP addresses; we will just take one. This is only for tests, so one is sufficient.
         let mut tcp_addr = None;
         let mut udp_addr = None;
-        for addr in local_address.into_iter() {
+        for addr in addresses {
             // Bind and register the TCP socket.
             let tcp_listener = socket_factory
                 .tcp_bind(addr)

@@ -12,8 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::dns::{DNS_CAPTURE_IPV4, DNS_CAPTURE_IPV6};
 use crate::drain;
 use crate::drain::DrainTrigger;
+use crate::inpod::istio::zds::DnsCaptureAddresses;
+use std::collections::BTreeMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 use tracing::{Instrument, debug, info};
 
@@ -31,6 +35,19 @@ use super::netns::{InpodNetns, NetnsID};
 pub(super) struct WorkloadState {
     drain: DrainTrigger,
     netns_id: NetnsID,
+    // The DNS capture listeners, one per address, each on its own drain, so that they can
+    // change while the workload's proxy keeps running. None: the DNS proxy listener serves
+    // that address.
+    dns_capture: BTreeMap<IpAddr, Option<DrainTrigger>>,
+}
+
+impl WorkloadState {
+    fn drains(self) -> impl Iterator<Item = DrainTrigger> {
+        self.dns_capture
+            .into_values()
+            .flatten()
+            .chain(std::iter::once(self.drain))
+    }
 }
 
 #[derive(Default)]
@@ -41,11 +58,14 @@ struct DrainingTasks {
 impl DrainingTasks {
     fn shutdown_workload(&mut self, workload_state: WorkloadState) {
         // Workload is gone, so no need to gracefully clean it up
-        let handle = tokio::spawn(
-            workload_state
-                .drain
-                .start_drain_and_wait(drain::DrainMode::Immediate),
-        );
+        let handle = tokio::spawn(async move {
+            futures::future::join_all(
+                workload_state
+                    .drains()
+                    .map(|drain| drain.start_drain_and_wait(drain::DrainMode::Immediate)),
+            )
+            .await;
+        });
         // before we push to draining, try to clear done entries, so the vector doesn't grow too much
         self.draining.retain(|x| !x.is_finished());
         // add deleted pod to draining. we do this so we make sure to wait for it incase we
@@ -68,7 +88,8 @@ pub struct WorkloadProxyManagerState {
     // workloads we wanted to start but couldn't because we had an error starting them.
     // This happened to use mainly in testing when we redeploy ztunnel, and the old pod was
     // not completely drained yet.
-    pending_workloads: hashbrown::HashMap<WorkloadUid, (WorkloadInfo, InpodNetns)>,
+    pending_workloads:
+        hashbrown::HashMap<WorkloadUid, (WorkloadInfo, InpodNetns, DnsCaptureAddresses)>,
     draining: DrainingTasks,
 
     // new connection stuff
@@ -149,9 +170,14 @@ impl WorkloadProxyManagerState {
                     namespace: wli.namespace,
                     service_account: wli.service_account,
                 };
-                self.add_workload(&poddata.workload_uid, info, netns)
-                    .await
-                    .map_err(|e| Error::ProxyError(poddata.workload_uid.0, e))
+                self.add_workload(
+                    &poddata.workload_uid,
+                    info,
+                    netns,
+                    poddata.dns_capture_addresses,
+                )
+                .await
+                .map_err(|e| Error::ProxyError(poddata.workload_uid.0, e))
             }
             WorkloadMessage::KeepWorkload(workload_uid) => {
                 info!(
@@ -218,9 +244,12 @@ impl WorkloadProxyManagerState {
     }
 
     pub async fn drain(self) {
-        let drain_futures =
-            self.workload_states.into_iter().map(|(_, v)| {
-                v.drain.start_drain_and_wait(drain::DrainMode::Graceful)
+        let drain_futures = self
+            .workload_states
+            .into_values()
+            .flat_map(WorkloadState::drains)
+            .map(|drain| {
+                drain.start_drain_and_wait(drain::DrainMode::Graceful)
             } /* do not .await here!!! */);
         // join these first, as we need to drive these to completion
         futures::future::join_all(drain_futures).await;
@@ -234,9 +263,15 @@ impl WorkloadProxyManagerState {
         workload_uid: &WorkloadUid,
         workload_info: WorkloadInfo,
         netns: InpodNetns,
+        dns_capture_addresses: DnsCaptureAddresses,
     ) -> Result<(), crate::proxy::Error> {
         match self
-            .add_workload_inner(workload_uid, &workload_info, netns.clone())
+            .add_workload_inner(
+                workload_uid,
+                &workload_info,
+                netns.clone(),
+                dns_capture_addresses,
+            )
             .await
         {
             Ok(()) => {
@@ -246,8 +281,10 @@ impl WorkloadProxyManagerState {
                 Ok(())
             }
             Err(e) => {
-                self.pending_workloads
-                    .insert(workload_uid.clone(), (workload_info, netns));
+                self.pending_workloads.insert(
+                    workload_uid.clone(),
+                    (workload_info, netns, dns_capture_addresses),
+                );
                 self.update_proxy_count_metrics();
                 Err(e)
             }
@@ -258,6 +295,7 @@ impl WorkloadProxyManagerState {
         workload_uid: &WorkloadUid,
         workload_info: &WorkloadInfo,
         netns: InpodNetns,
+        dns_capture_addresses: DnsCaptureAddresses,
     ) -> Result<(), crate::proxy::Error> {
         // check if we have a proxy already
         let maybe_existing = self.workload_states.get(workload_uid);
@@ -272,7 +310,11 @@ impl WorkloadProxyManagerState {
                 // idempotency - no error if we already have a proxy for the workload
                 // check if the inodes match. if they don't, we have a new netns
                 // we need to drain the previous proxy and add this one.
-                return Ok(());
+                // The node agent may still have changed the DNS capture addresses, for example in
+                // the snapshot after a reconnect: update those listeners alone.
+                return self
+                    .update_dns_capture(workload_uid, workload_info, netns, dns_capture_addresses)
+                    .await;
             }
         }
         self.admin_handler
@@ -296,7 +338,7 @@ impl WorkloadProxyManagerState {
             .new_proxies_from_factory(
                 Some(drain_rx),
                 workload_info.clone(),
-                Arc::from(self.inpod_config.socket_factory(netns)),
+                Arc::from(self.inpod_config.socket_factory(netns.clone())),
             )
             .await?;
 
@@ -329,9 +371,82 @@ impl WorkloadProxyManagerState {
             WorkloadState {
                 drain: drain_tx,
                 netns_id: workload_netns_id,
+                dns_capture: BTreeMap::new(),
             },
         );
 
+        self.update_dns_capture(workload_uid, workload_info, netns, dns_capture_addresses)
+            .await
+    }
+
+    // Starts and stops the DNS capture listeners of a running workload, one address at a time,
+    // so that the listeners that do not change keep running. On failure the workload keeps
+    // running with the listeners it has, and a retry starts the missing ones.
+    async fn update_dns_capture(
+        &mut self,
+        workload_uid: &WorkloadUid,
+        workload_info: &WorkloadInfo,
+        netns: InpodNetns,
+        dns_capture_addresses: DnsCaptureAddresses,
+    ) -> Result<(), crate::proxy::Error> {
+        let wanted: &[IpAddr] = match dns_capture_addresses {
+            DnsCaptureAddresses::None => &[],
+            DnsCaptureAddresses::Ipv4 => &[IpAddr::V4(DNS_CAPTURE_IPV4)],
+            DnsCaptureAddresses::Ipv4AndIpv6 => {
+                &[IpAddr::V4(DNS_CAPTURE_IPV4), IpAddr::V6(DNS_CAPTURE_IPV6)]
+            }
+            DnsCaptureAddresses::Ipv6 => &[IpAddr::V6(DNS_CAPTURE_IPV6)],
+        };
+        let Some(state) = self.workload_states.get_mut(workload_uid) else {
+            return Ok(());
+        };
+        let stale: Vec<IpAddr> = state
+            .dns_capture
+            .keys()
+            .filter(|ip| !wanted.contains(ip))
+            .copied()
+            .collect();
+        let missing: Vec<IpAddr> = wanted
+            .iter()
+            .filter(|ip| !state.dns_capture.contains_key(ip))
+            .copied()
+            .collect();
+        if stale.is_empty() && missing.is_empty() {
+            return Ok(());
+        }
+        info!(
+            uid = workload_uid.0,
+            dns_capture_addresses = dns_capture_addresses.as_str_name(),
+            "updating the DNS capture listeners"
+        );
+        let stopped: Vec<DrainTrigger> = stale
+            .iter()
+            .filter_map(|ip| state.dns_capture.remove(ip).flatten())
+            .collect();
+        for drain in stopped {
+            drain
+                .start_drain_and_wait(drain::DrainMode::Immediate)
+                .await;
+        }
+        for ip in missing {
+            let (drain_tx, drain_rx) = drain::new();
+            let server = self
+                .proxy_gen
+                .new_dns_capture_proxy(
+                    drain_rx,
+                    workload_info.clone(),
+                    Arc::from(self.inpod_config.socket_factory(netns.clone())),
+                    ip,
+                )
+                .await?;
+            let drain = server.map(|server| {
+                tokio::spawn(server.run().instrument(tracing::info_span!("dns_capture", wl=%format!("{}/{}", workload_info.namespace, workload_info.name))));
+                drain_tx
+            });
+            if let Some(state) = self.workload_states.get_mut(workload_uid) {
+                state.dns_capture.insert(ip, drain);
+            }
+        }
         Ok(())
     }
 
@@ -351,9 +466,12 @@ impl WorkloadProxyManagerState {
     pub async fn retry_pending(&mut self) {
         let current_pending_workloads = std::mem::take(&mut self.pending_workloads);
 
-        for (uid, (info, netns)) in current_pending_workloads {
+        for (uid, (info, netns, dns_capture_addresses)) in current_pending_workloads {
             info!(uid = uid.0, "retrying workload");
-            match self.add_workload(&uid, info, netns).await {
+            match self
+                .add_workload(&uid, info, netns, dns_capture_addresses)
+                .await
+            {
                 Ok(()) => {}
                 Err(e) => {
                     info!(uid = uid.0, "retrying workload failed: {}", e);
@@ -409,6 +527,61 @@ mod tests {
         })
     }
 
+    // Runs f in the network namespace ns.
+    fn in_netns<T>(ns: &std::os::fd::OwnedFd, f: impl FnOnce() -> T) -> T {
+        InpodNetns::new(
+            Arc::new(InpodNetns::current().unwrap()),
+            ns.try_clone().unwrap(),
+        )
+        .unwrap()
+        .run(f)
+        .unwrap()
+    }
+
+    const CAPTURE_V4: &str = "169.254.7.53:15053";
+    const CAPTURE_V6: &str = "[fd16:9254:7127:1337:ffff:ffff:ffff:53]:15053";
+
+    // Assigns DNS capture addresses in ns, as the node agent does before adding the workload.
+    fn assign_dns_capture_addresses(ns: &std::os::fd::OwnedFd, ipv4: bool, ipv6: bool) {
+        let mut addresses = Vec::new();
+        if ipv4 {
+            addresses.push(["addr", "add", "169.254.7.53/32", "dev", "lo"].as_slice());
+        }
+        if ipv6 {
+            addresses.push(
+                [
+                    "addr",
+                    "add",
+                    "fd16:9254:7127:1337:ffff:ffff:ffff:53/128",
+                    "dev",
+                    "lo",
+                    "nodad",
+                ]
+                .as_slice(),
+            );
+        }
+        in_netns(ns, || {
+            for args in addresses {
+                let status = std::process::Command::new("ip")
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "ip {args:?}");
+            }
+        });
+    }
+
+    // Whether a listener holds the IPv4 and the IPv6 DNS capture port in ns.
+    fn dns_capture_bound(ns: &std::os::fd::OwnedFd) -> (bool, bool) {
+        in_netns(ns, || {
+            let taken = |address: &str| match std::net::TcpListener::bind(address) {
+                Ok(_) => false,
+                Err(e) => e.kind() == std::io::ErrorKind::AddrInUse,
+            };
+            (taken(CAPTURE_V4), taken(CAPTURE_V6))
+        })
+    }
+
     macro_rules! fixture {
         () => {{
             if !crate::test_helpers::can_run_privilged_test() {
@@ -429,6 +602,258 @@ mod tests {
         }};
     }
 
+    fn add_data(
+        ns: &std::os::fd::OwnedFd,
+        dns_capture_addresses: DnsCaptureAddresses,
+    ) -> WorkloadData {
+        WorkloadData {
+            netns: ns.try_clone().unwrap(),
+            workload_uid: uid(0),
+            workload_info: workload_info(),
+            dns_capture_addresses,
+        }
+    }
+
+    #[tokio::test]
+    async fn add_workload_binds_the_dns_capture_addresses_it_is_given() {
+        for (dns_capture_addresses, bound) in [
+            (DnsCaptureAddresses::None, (false, false)),
+            (DnsCaptureAddresses::Ipv4, (true, false)),
+            (DnsCaptureAddresses::Ipv4AndIpv6, (true, true)),
+            (DnsCaptureAddresses::Ipv6, (false, true)),
+        ] {
+            let fixture = fixture!();
+            let mut state = fixture.state;
+            let ns = new_netns();
+            // The node agent assigns only the addresses it announces, as for a pod without
+            // IPv4, and an address it announces is the only one bound, as for a pod without
+            // IPv6.
+            assign_dns_capture_addresses(
+                &ns,
+                dns_capture_addresses != DnsCaptureAddresses::Ipv6,
+                matches!(
+                    dns_capture_addresses,
+                    DnsCaptureAddresses::Ipv4AndIpv6 | DnsCaptureAddresses::Ipv6
+                ),
+            );
+            state
+                .process_msg(WorkloadMessage::AddWorkload(add_data(
+                    &ns,
+                    dns_capture_addresses,
+                )))
+                .await
+                .unwrap();
+            assert_eq!(dns_capture_bound(&ns), bound, "{dns_capture_addresses:?}");
+            state.drain().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_proxy_replies_from_the_capture_addresses() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, true);
+        state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4AndIpv6,
+            )))
+            .await
+            .unwrap();
+        for capture in [CAPTURE_V4, CAPTURE_V6] {
+            let capture: std::net::SocketAddr = capture.parse().unwrap();
+            let client_ns = ns.try_clone().unwrap();
+            // The client blocks; it runs off the runtime thread, which serves the DNS proxy.
+            let from = tokio::task::spawn_blocking(move || {
+                in_netns(&client_ns, || {
+                    let any: std::net::SocketAddr = if capture.is_ipv6() {
+                        "[::]:0".parse().unwrap()
+                    } else {
+                        "0.0.0.0:0".parse().unwrap()
+                    };
+                    let socket = std::net::UdpSocket::bind(any).unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    // A query whose question is cut short: the server answers FORMERR at once,
+                    // without looking anything up.
+                    let query = [0xab, 0xcd, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0, 5, b'a'];
+                    socket.send_to(&query, capture).unwrap();
+                    let mut buf = [0u8; 512];
+                    let (n, from) = socket.recv_from(&mut buf).unwrap();
+                    assert!(n >= 12 && buf[..2] == [0xab, 0xcd], "unexpected reply");
+                    from
+                })
+            })
+            .await
+            .unwrap();
+            assert_eq!(from, capture);
+        }
+        state.drain().await;
+    }
+
+    #[tokio::test]
+    async fn failed_dns_capture_listeners_leave_the_proxy_running() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, true);
+        // Take the IPv4 capture port, so that the capture listeners fail to start.
+        let conflict = in_netns(&ns, || std::net::TcpListener::bind(CAPTURE_V4).unwrap());
+        let ret = state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4AndIpv6,
+            )))
+            .await;
+        assert!(ret.is_err());
+        assert!(state.have_pending());
+        assert_eq!(fixture.metrics.proxies_started.get(), 1);
+
+        // The retry starts the capture listeners alone.
+        drop(conflict);
+        state.retry_pending().await;
+        assert!(!state.have_pending());
+        assert_eq!(dns_capture_bound(&ns), (true, true));
+        assert_eq!(fixture.metrics.proxies_started.get(), 1);
+        state.drain().await;
+    }
+
+    #[tokio::test]
+    async fn resent_workload_updates_only_its_dns_capture_listeners() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, true);
+        for (dns_capture_addresses, bound) in [
+            (DnsCaptureAddresses::None, (false, false)),
+            (DnsCaptureAddresses::Ipv4AndIpv6, (true, true)),
+            (DnsCaptureAddresses::Ipv6, (false, true)),
+            (DnsCaptureAddresses::Ipv4, (true, false)),
+            (DnsCaptureAddresses::Ipv6, (false, true)),
+            (DnsCaptureAddresses::None, (false, false)),
+        ] {
+            state
+                .process_msg(WorkloadMessage::AddWorkload(add_data(
+                    &ns,
+                    dns_capture_addresses,
+                )))
+                .await
+                .unwrap();
+            assert!(!state.have_pending());
+            assert_eq!(dns_capture_bound(&ns), bound, "{dns_capture_addresses:?}");
+            // The workload's proxy kept running.
+            assert_eq!(fixture.metrics.proxies_started.get(), 1);
+        }
+        state.drain().await;
+    }
+
+    // Shutdown and drain stop the workload proxy and every DNS capture listener.
+    #[test]
+    fn workload_drains_include_the_dns_capture_listeners() {
+        let (proxy, _) = drain::new();
+        let (capture_v4, _) = drain::new();
+        let state = WorkloadState {
+            drain: proxy,
+            netns_id: NetnsID { inode: 1, dev: 1 },
+            dns_capture: BTreeMap::from([
+                (IpAddr::V4(DNS_CAPTURE_IPV4), Some(capture_v4)),
+                // Served by the DNS proxy listener: nothing of its own to stop.
+                (IpAddr::V6(DNS_CAPTURE_IPV6), None),
+            ]),
+        };
+        assert_eq!(state.drains().count(), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_ipv6_upgrade_keeps_the_ipv4_capture_listener() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, false);
+        state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4,
+            )))
+            .await
+            .unwrap();
+        // The IPv6 capture address is not assigned yet, so its listener fails to start.
+        let ret = state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4AndIpv6,
+            )))
+            .await;
+        assert!(ret.is_err());
+        assert!(state.have_pending());
+        assert_eq!(dns_capture_bound(&ns), (true, false));
+
+        in_netns(&ns, || {
+            let status = std::process::Command::new("ip")
+                .args([
+                    "addr",
+                    "add",
+                    "fd16:9254:7127:1337:ffff:ffff:ffff:53/128",
+                    "dev",
+                    "lo",
+                    "nodad",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+        });
+        state.retry_pending().await;
+        assert!(!state.have_pending());
+        assert_eq!(dns_capture_bound(&ns), (true, true));
+        assert_eq!(fixture.metrics.proxies_started.get(), 1);
+        state.drain().await;
+    }
+
+    #[tokio::test]
+    async fn drain_waits_for_the_dns_capture_listeners() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, true);
+        state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4AndIpv6,
+            )))
+            .await
+            .unwrap();
+        state.drain().await;
+        assert_eq!(dns_capture_bound(&ns), (false, false));
+    }
+
+    #[tokio::test]
+    async fn deleted_workload_releases_its_dns_capture_listeners() {
+        let fixture = fixture!();
+        let mut state = fixture.state;
+        let ns = new_netns();
+        assign_dns_capture_addresses(&ns, true, true);
+        state
+            .process_msg(WorkloadMessage::AddWorkload(add_data(
+                &ns,
+                DnsCaptureAddresses::Ipv4AndIpv6,
+            )))
+            .await
+            .unwrap();
+        assert_eq!(dns_capture_bound(&ns), (true, true));
+        state
+            .process_msg(WorkloadMessage::WorkloadSnapshotSent)
+            .await
+            .unwrap();
+        state
+            .process_msg(WorkloadMessage::DelWorkload(uid(0)))
+            .await
+            .unwrap();
+        state.drain().await;
+        assert_eq!(dns_capture_bound(&ns), (false, false));
+    }
+
     #[tokio::test]
     async fn add_workload_starts_a_proxy() {
         let fixture = fixture!();
@@ -437,6 +862,7 @@ mod tests {
             netns: new_netns(),
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
         state
             .process_msg(WorkloadMessage::AddWorkload(data))
@@ -454,6 +880,7 @@ mod tests {
             netns: ns.try_clone().unwrap(),
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
         state
             .process_msg(WorkloadMessage::AddWorkload(data))
@@ -463,6 +890,7 @@ mod tests {
             netns: ns,
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
         state
             .process_msg(WorkloadMessage::AddWorkload(data))
@@ -484,6 +912,7 @@ mod tests {
             netns: ns,
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
 
         let ret = state.process_msg(WorkloadMessage::AddWorkload(data)).await;
@@ -521,6 +950,7 @@ mod tests {
                 netns: ns1,
                 workload_uid: uid(0),
                 workload_info: workload_info(),
+                dns_capture_addresses: DnsCaptureAddresses::None,
             }))
             .await;
         assert!(ret.is_err());
@@ -532,6 +962,7 @@ mod tests {
                 netns: ns2,
                 workload_uid: uid(0),
                 workload_info: workload_info(),
+                dns_capture_addresses: DnsCaptureAddresses::None,
             }))
             .await
             .expect("should start");
@@ -555,6 +986,7 @@ mod tests {
             netns: ns,
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
         state
             .process_msg(WorkloadMessage::WorkloadSnapshotSent)
@@ -588,6 +1020,7 @@ mod tests {
             netns: ns,
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
 
         let ret = state.process_msg(WorkloadMessage::AddWorkload(data)).await;
@@ -623,6 +1056,7 @@ mod tests {
             netns: ns.try_clone().unwrap(),
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
 
         let workload_uid = data.workload_uid.clone();
@@ -633,6 +1067,7 @@ mod tests {
             netns: ns,
             workload_uid,
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         });
 
         state
@@ -657,6 +1092,7 @@ mod tests {
             netns: new_netns(),
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
 
         let workload_uid = data.workload_uid.clone();
@@ -691,6 +1127,7 @@ mod tests {
             netns: new_netns(),
             workload_uid: uid(0),
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
         let workload_uid = data.workload_uid.clone();
 
@@ -699,6 +1136,7 @@ mod tests {
             netns: new_netns(),
             workload_uid,
             workload_info: workload_info(),
+            dns_capture_addresses: DnsCaptureAddresses::None,
         });
 
         state.process_msg(add1).await.unwrap();
@@ -718,6 +1156,7 @@ mod tests {
             netns: new_netns(),
             workload_uid: uid(0),
             workload_info: None,
+            dns_capture_addresses: DnsCaptureAddresses::None,
         };
 
         let add = WorkloadMessage::AddWorkload(data);

@@ -154,11 +154,13 @@ fn get_workload_data(
     let payload = req.payload.ok_or(anyhow::anyhow!("no payload"))?;
     match (payload, maybe_our_fd) {
         (Payload::Add(a), Some(our_netns)) => {
+            let dns_capture_addresses = a.dns_capture_addresses();
             let uid = a.uid;
             Ok(WorkloadMessage::AddWorkload(WorkloadData {
                 netns: our_netns,
                 workload_uid: super::WorkloadUid::new(uid),
                 workload_info: a.workload_info,
+                dns_capture_addresses,
             }))
         }
         (Payload::Add(_), None) => Err(anyhow::anyhow!("No control message")),
@@ -277,7 +279,12 @@ mod tests {
 
         let m = get_workload_data(&data[..], Some(owned_fd), flags).unwrap();
 
-        assert!(matches!(m, WorkloadMessage::AddWorkload(_)));
+        match m {
+            WorkloadMessage::AddWorkload(data) => {
+                assert_eq!(data.dns_capture_addresses, zds::DnsCaptureAddresses::None)
+            }
+            _ => panic!("unexpected message"),
+        }
     }
 
     #[test]
@@ -294,6 +301,7 @@ mod tests {
             istio::zds::AddWorkload {
                 uid: uid.clone().into_string(),
                 workload_info: Some(wi.clone()),
+                dns_capture_addresses: zds::DnsCaptureAddresses::Ipv4AndIpv6.into(),
             },
         ));
 
@@ -303,6 +311,10 @@ mod tests {
             WorkloadMessage::AddWorkload(data) => {
                 assert_eq!(data.workload_info, Some(wi));
                 assert_eq!(data.workload_uid, uid);
+                assert_eq!(
+                    data.dns_capture_addresses,
+                    zds::DnsCaptureAddresses::Ipv4AndIpv6
+                );
             }
             _ => panic!("unexpected message"),
         }
